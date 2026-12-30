@@ -227,3 +227,6 @@ __marimo__/
 
 # Scratch vector store written by vector_db_ingestion.ipynb
 chroma_db_notebook/
+
+# CSV job results written by the API
+outputs/
