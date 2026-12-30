@@ -11,14 +11,20 @@ import threading
 from contextlib import asynccontextmanager
 from datetime import datetime
 
-from fastapi import FastAPI, HTTPException, Query
+from pathlib import Path
+
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse
 
 from src import AddressCorrector, Trace, get_settings
+from src.batch import decode, parse_csv
 from src.log_buffer import memory_handler, setup_logging
+from src.rerank import shutdown_pool
 
-from .schemas import CorrectRequest, IngestRequest
+from .jobs import JobManager
+from .schemas import BatchRequest, CorrectRequest, IngestRequest
 
 logger = logging.getLogger("api")
 settings = get_settings()
@@ -56,6 +62,7 @@ class Engine:
 
 
 engine = Engine()
+jobs = JobManager(settings.output_dir, settings.max_concurrent_jobs)
 
 
 @asynccontextmanager
@@ -64,14 +71,18 @@ async def lifespan(app: FastAPI):
     logger.info("Starting address corrector API (model=%s, chroma=%s)", settings.model_name, settings.chroma_path)
     threading.Thread(target=engine.load, name="engine-loader", daemon=True).start()
     yield
+    jobs.shutdown()
+    shutdown_pool()
 
 
 app = FastAPI(
     title="Embedding-based Address Corrector",
-    description="Corrects district, thana and post office names in Bangla addresses using BGE-M3 "
-                "embeddings, ChromaDB vector search (thana and post office search filtered by the corrected "
-                "district) and character n-gram sliding re-ranking (60% sliding, 40% similarity).",
-    version="1.0.0",
+    description="Corrects district, thana and post office names of Bangla addresses and extracts their post code "
+                "(4 Bangla digits taken from the address text) "
+                "using BGE-M3 embeddings, ChromaDB vector search (thana and post office search filtered by the "
+                "corrected district) and character n-gram sliding re-ranking. Single addresses, JSON batches and "
+                "CSV jobs (asynchronous, several at once).",
+    version="2.0.0",
     lifespan=lifespan,
 )
 app.add_middleware(
@@ -93,7 +104,13 @@ def health():
         "dimension": corrector.embedder.dimension if corrector else None,
         "chroma_path": str(settings.chroma_path),
         "defaults": {"n_results": settings.n_results, "padding": settings.padding,
-                     "sliding_weight": settings.sliding_weight, "similarity_weight": settings.similarity_weight},
+                     "sliding_weight": settings.sliding_weight, "similarity_weight": settings.similarity_weight,
+                     "fallback_min_coverage": settings.fallback_min_coverage},
+        "performance": {"threads": corrector.embedder.threads if corrector else settings.threads,
+                        "rerank_workers": settings.rerank_workers, "embed_batch_size": settings.embed_batch_size,
+                        "chunk_size": settings.chunk_size, "max_concurrent_jobs": settings.max_concurrent_jobs,
+                        "max_upload_mb": settings.max_upload_mb,
+                        "cache": corrector.embedder.cache_info() if corrector else None},
         "started_at": engine.started_at,
         "ready_at": engine.ready_at,
         "collections": corrector.store.stats() if corrector else [],
@@ -156,6 +173,89 @@ def correct_stream(request: CorrectRequest):
             yield json.dumps(item, ensure_ascii=False) + "\n"
 
     return StreamingResponse(stream(), media_type="application/x-ndjson")
+
+
+@app.post("/api/correct/batch")
+def correct_batch(request: BatchRequest):
+    """Corrects a list of addresses in one pipelined batch; returns one compact row per address, in order."""
+    corrector = engine.require()
+    rows = corrector.correct_many(request.addresses, n_results=request.n_results, padding=request.padding,
+                                  details=False)
+    counts = {status: sum(row["status"] == status for row in rows) for status in ("success", "partial", "failed")}
+    return {"count": len(rows), **counts, "rows": rows}
+
+
+# ---------- CSV jobs ----------
+
+@app.post("/api/jobs", status_code=201)
+async def create_job(
+    request: Request,
+    filename: str = Query("addresses.csv", max_length=255),
+    details: bool = Query(False, description="also write corrected_address, missing, scores, ... columns"),
+    id_column: str | None = Query(None),
+    address_column: str | None = Query(None),
+    n_results: int | None = Query(None, ge=1, le=100),
+    padding: int | None = Query(None, ge=0, le=20),
+):
+    """Starts an asynchronous CSV job. The request body is the CSV file itself (id and address columns).
+    Several jobs can run at once; poll GET /api/jobs/{id}, then download GET /api/jobs/{id}/download."""
+    corrector = engine.require()
+    body = await request.body()
+    if len(body) > settings.max_upload_mb * 1024 * 1024:
+        raise HTTPException(413, f"The CSV is larger than {settings.max_upload_mb} MB")
+    try:
+        source = await run_in_threadpool(lambda: parse_csv(decode(body), id_column, address_column))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+    if not source.rows:
+        raise HTTPException(400, "The CSV has no data rows")
+    job = jobs.submit(corrector, Path(filename).name, source, details, n_results, padding, None)
+    return job.info()
+
+
+@app.get("/api/jobs")
+def list_jobs():
+    return {"jobs": jobs.list()}
+
+
+def _job(job_id: str):
+    job = jobs.get(job_id)
+    if job is None:
+        raise HTTPException(404, f"No job {job_id}")
+    return job
+
+
+@app.get("/api/jobs/{job_id}")
+def job_status(job_id: str):
+    return _job(job_id).info()
+
+
+@app.get("/api/jobs/{job_id}/rows")
+def job_rows(job_id: str, offset: int = Query(0, ge=0), limit: int = Query(100, ge=1, le=1000),
+             status: str | None = Query(None, pattern="^(success|partial|failed)$")):
+    return _job(job_id).page(offset, limit, status)
+
+
+@app.get("/api/jobs/{job_id}/download")
+def job_download(job_id: str):
+    job = _job(job_id)
+    if job.status != "done" or not job.output_path.exists():
+        raise HTTPException(409, f"Job {job_id} is {job.status}; the CSV is ready when it is done")
+    return FileResponse(job.output_path, media_type="text/csv; charset=utf-8",
+                        filename=f"{Path(job.filename).stem}_corrected.csv")
+
+
+@app.post("/api/jobs/{job_id}/cancel")
+def job_cancel(job_id: str):
+    _job(job_id)
+    return jobs.cancel(job_id).info()
+
+
+@app.delete("/api/jobs/{job_id}")
+def job_delete(job_id: str):
+    if not jobs.delete(job_id):
+        raise HTTPException(404, f"No job {job_id}")
+    return {"deleted": job_id}
 
 
 @app.post("/api/ingest")

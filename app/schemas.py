@@ -19,3 +19,8 @@ class CorrectRequest(BaseModel):
 
 class IngestRequest(BaseModel):
     force: bool = Field(True, description="Re-ingest even when collections are already up to date")
+
+class BatchRequest(BaseModel):
+    addresses: list[str] = Field(..., min_length=1, max_length=5000, description="Raw Bangla addresses")
+    n_results: int | None = Field(None, ge=1, le=100)
+    padding: int | None = Field(None, ge=0, le=20)
