@@ -3,7 +3,7 @@ import re
 import shutil
 import sqlite3
 import threading
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 import chromadb
@@ -17,6 +17,41 @@ from .trace import Trace
 SEGMENT_DIR = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 
 
+class ReadWriteLock:
+    """Many concurrent searches (readers), or one re-ingestion (writer) that waits for them to finish."""
+
+    def __init__(self):
+        self._cond = threading.Condition(threading.Lock())
+        self._readers = 0
+        self._writer = False
+
+    @contextmanager
+    def read(self):
+        with self._cond:
+            while self._writer:
+                self._cond.wait()
+            self._readers += 1
+        try:
+            yield
+        finally:
+            with self._cond:
+                self._readers -= 1
+                self._cond.notify_all()
+
+    @contextmanager
+    def write(self):
+        with self._cond:
+            while self._writer or self._readers:
+                self._cond.wait()
+            self._writer = True
+        try:
+            yield
+        finally:
+            with self._cond:
+                self._writer = False
+                self._cond.notify_all()
+
+
 class LocationStore:
     """One cosine-space ChromaDB collection per address field ("জেলা: ঢাকা", "থানা: ...", ...)."""
 
@@ -27,7 +62,8 @@ class LocationStore:
         self.embedder = embedder
         self.fields = fields
         # Re-ingestion empties collections, so queries must not run while it happens
-        self.lock = threading.RLock()
+        self.lock = ReadWriteLock()
+        self._memory: dict[str, "_MemoryIndex"] = {}  # in-memory copies for exact search, reset on ingestion
 
     def _fingerprint(self, spec: FieldSpec) -> str:
         # Changes whenever the reference names, their metadata, the document format or the model change
@@ -113,7 +149,8 @@ class LocationStore:
         ids = [f"{spec.collection}_{i}" for i in range(len(texts))]
         metadatas = [{"name": record.name, **dict(record.metadata)} for record in records]
         batch = self.client.get_max_batch_size()  # thousands of post offices can exceed one upsert
-        with self.lock:
+        with self.lock.write():
+            self._memory.pop(spec.collection, None)
             collection = self._reset_collection(spec)
             for start in range(0, len(texts), batch):
                 end = start + batch
@@ -143,39 +180,37 @@ class LocationStore:
             summary[spec.collection] = {"ingested": True, "count": self.ingest(spec, trace)}
         return summary
 
+    def _index(self, spec: FieldSpec) -> "_MemoryIndex":
+        # The collections are small (~10k x 1024 floats = 40 MB), so searches run on an in-memory copy:
+        # exact cosine search (never misses a neighbour, unlike approximate HNSW), one multi-threaded
+        # matrix product per batch, and the district filter is a precomputed row index
+        index = self._memory.get(spec.collection)
+        if index is None:
+            with self.lock.read():  # stored under the lock, so a concurrent re-ingestion can't be undone
+                result = self.client.get_collection(spec.collection).get(include=["documents", "metadatas", "embeddings"])
+                index = _MemoryIndex(result["ids"], result["documents"], result["metadatas"], result["embeddings"])
+                self._memory[spec.collection] = index
+        return index
+
     def count(self, spec: FieldSpec, where: dict | None = None) -> int:
         # Records a query with this metadata filter would search
-        with self.lock:
-            collection = self.client.get_collection(spec.collection)
-            return len(collection.get(where=where, include=[])["ids"]) if where else collection.count()
+        return len(self._index(spec).rows(where))
 
     def query(self, spec: FieldSpec, embedding: np.ndarray, n_results: int, where: dict | None = None) -> list[dict]:
-        # `where` is a metadata filter, e.g. {"district": "ঢাকা"}: only matching records are searched
-        with self.lock:
-            collection = self.client.get_collection(spec.collection)
-            # With a filter, Chroma returns at most the matching records (none when nothing matches)
-            result = collection.query(
-                query_embeddings=[embedding.tolist()],
-                n_results=max(1, min(n_results, collection.count())),
-                where=where,
-                include=["documents", "metadatas", "distances"],
-            )
+        return self.query_many(spec, np.asarray(embedding)[None, :], n_results, where)[0]
 
-        return [
-            {
-                "rank": rank,
-                "id": record_id,
-                "name": metadata["name"],
-                "metadata": {key: value for key, value in metadata.items() if key != "name"},
-                "text": document,
-                "distance": max(float(distance), 0.0),  # cosine distance can come back as -0.0
-                "similarity": 1.0 - max(float(distance), 0.0),
-            }
-            for rank, (record_id, document, metadata, distance) in enumerate(
-                zip(result["ids"][0], result["documents"][0], result["metadatas"][0], result["distances"][0]),
-                start=1,
-            )
-        ]
+    def query_many(self, spec: FieldSpec, embeddings: np.ndarray, n_results: int,
+                   where: dict | None = None) -> list[list[dict]]:
+        # One candidate list per query embedding (nearest first), all with the same metadata filter, e.g.
+        # {"district": "ঢাকা"}: only matching records are searched; none when nothing matches
+        if len(embeddings) == 0:
+            return []
+        return self._index(spec).search(np.asarray(embeddings, dtype=np.float32), n_results, where)
+
+    def documents_with_embeddings(self, spec: FieldSpec) -> tuple[list[str], np.ndarray]:
+        # Every stored document and its embedding, used to seed the query embedding cache
+        index = self._index(spec)
+        return index.documents, index.embeddings
 
     def stats(self) -> list[dict]:
         rows = []
@@ -193,3 +228,55 @@ class LocationStore:
                 "status": reason,
             })
         return rows
+
+
+class _MemoryIndex:
+    """Exact cosine search over one collection's stored (normalized) embeddings."""
+
+    def __init__(self, ids: list[str], documents: list[str], metadatas: list[dict], embeddings):
+        self.ids = list(ids)
+        self.documents = list(documents)
+        self.metadatas = [dict(m or {}) for m in metadatas]
+        self.embeddings = np.ascontiguousarray(np.asarray(embeddings, dtype=np.float32))
+        self._rows: dict[tuple, np.ndarray] = {(): np.arange(len(self.ids))}
+        self._lock = threading.Lock()
+
+    def rows(self, where: dict | None) -> np.ndarray:
+        key = tuple(sorted((where or {}).items()))
+        rows = self._rows.get(key)
+        if rows is None:
+            rows = np.array([i for i, m in enumerate(self.metadatas) if all(m.get(k) == v for k, v in key)], dtype=np.int64)
+            with self._lock:
+                self._rows[key] = rows
+        return rows
+
+    def search(self, queries: np.ndarray, n_results: int, where: dict | None) -> list[list[dict]]:
+        rows = self.rows(where)
+        if len(rows) == 0:
+            return [[] for _ in queries]
+        matrix = self.embeddings if len(rows) == len(self.ids) else self.embeddings[rows]
+        similarity = queries @ matrix.T  # cosine similarity (all vectors are normalized)
+        k = min(n_results, len(rows))
+        if k < len(rows):
+            top = np.argpartition(-similarity, k - 1, axis=1)[:, :k]
+        else:
+            top = np.tile(np.arange(len(rows)), (len(queries), 1))
+        out = []
+        for q, columns in enumerate(top):
+            columns = columns[np.lexsort((columns, -similarity[q, columns]))]  # by similarity, then stored order
+            hits = []
+            for rank, column in enumerate(columns, start=1):
+                i = int(rows[column])
+                metadata = self.metadatas[i]
+                distance = max(1.0 - float(similarity[q, column]), 0.0)
+                hits.append({
+                    "rank": rank,
+                    "id": self.ids[i],
+                    "name": metadata["name"],
+                    "metadata": {key: value for key, value in metadata.items() if key != "name"},
+                    "text": self.documents[i],
+                    "distance": distance,
+                    "similarity": 1.0 - distance,
+                })
+            out.append(hits)
+        return out

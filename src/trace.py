@@ -25,9 +25,11 @@ LEVELS = {
 
 
 class Trace:
-    def __init__(self, sink: Callable[[dict], None] | None = None, log: logging.Logger = logger):
+    def __init__(self, sink: Callable[[dict], None] | None = None, log: logging.Logger = logger, quiet: bool = False):
+        # quiet: keep timings but record no events (batch rows, where per-step logs would only cost time)
         self.events: list[dict] = []
         self.timings: dict[str, float] = {}
+        self.quiet = quiet
         self._sink = sink
         self._log = log
         self._start = time.perf_counter()
@@ -37,6 +39,8 @@ class Trace:
         return round((time.perf_counter() - self._start) * 1000, 2)
 
     def log(self, step: str, message: str, level: str = "info", data: dict[str, Any] | None = None) -> dict:
+        if self.quiet:
+            return {}
         event = {
             "seq": len(self.events) + 1,
             "time": datetime.now().isoformat(timespec="milliseconds"),
@@ -61,4 +65,8 @@ class Trace:
             yield timer
         finally:
             timer["ms"] = round((time.perf_counter() - start) * 1000, 2)
-            self.timings[key] = round(self.timings.get(key, 0.0) + timer["ms"], 2)
+            self.add_time(key, timer["ms"])
+
+    def add_time(self, key: str, ms: float) -> None:
+        # For work shared by several traces (one batched model call / vector search for many addresses)
+        self.timings[key] = round(self.timings.get(key, 0.0) + ms, 2)

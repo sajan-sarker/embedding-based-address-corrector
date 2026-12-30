@@ -8,6 +8,7 @@ their district as metadata so their search can be filtered by the corrected dist
 """
 
 import json
+import re
 import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
@@ -49,6 +50,54 @@ def _clean(value) -> str:
     return unicodedata.normalize("NFC", value).strip() if isinstance(value, str) else ""
 
 
+# The data spells four districts two ways (68 names for Bangladesh's 64 districts). Records with the
+# second spelling are merged into the first, so each district has one name and all of its thanas and
+# post offices are searched together.
+DISTRICT_ALIASES = {
+    "চাপাই": "চাঁপাইনবাবগঞ্জ",
+    "নগাঁও": "নওগাঁ",
+    "নেত্রকোনা": "নেত্রকোণা",
+    "রাঙামাটি": "রাঙ্গামাটি",
+}
+DISTRICT_ALIASES = {unicodedata.normalize("NFC", k): unicodedata.normalize("NFC", v) for k, v in DISTRICT_ALIASES.items()}
+
+
+def canonical_district(name: str) -> str:
+    return DISTRICT_ALIASES.get(name, name)
+
+
+# Some reference names carry stray punctuation ("এনায়েতপুর।", "ঘোসগাঁও,", "ইসলামপুর-"); it is left out of results
+_EDGE_PUNCTUATION = re.compile(r"^[\s,।.;:\-–]+|[\s,।.;:\-–]+$")
+_POST_CODE = re.compile(r"[০-৯]{4}")
+
+
+def display_name(name: str) -> str:
+    return " ".join(_EDGE_PUNCTUATION.sub("", name).split()) or name
+
+
+def load_post_codes(path: Path) -> dict[tuple[str, str], str]:
+    """(district, post office name) -> post code, for filling in a code the address does not have.
+
+    Names are keyed by `display_name`, so both a corrected post office and a thana name written as the
+    post office match. A post office with several codes gets the smallest one (usually the main office).
+    Bangla digits sort in numeric order and codes are 4 digits, so string comparison is numeric.
+    """
+    with open(path, encoding="utf-8") as file:
+        data = json.load(file)
+    codes: dict[tuple[str, str], str] = {}
+    for entry in data.values():
+        values = entry.get("data") or {}
+        district = canonical_district(_clean(values.get("district")))
+        name = _clean(values.get("post office"))
+        code = _clean(values.get("post_code"))
+        if not (district and name and _POST_CODE.fullmatch(code)):
+            continue
+        key = (district, display_name(name))
+        if key not in codes or code < codes[key]:
+            codes[key] = code
+    return codes
+
+
 def load_fields(path: Path) -> tuple[FieldSpec, ...]:
     with open(path, encoding="utf-8") as file:
         data = json.load(file)
@@ -57,6 +106,7 @@ def load_fields(path: Path) -> tuple[FieldSpec, ...]:
     for entry in data.values():
         values = entry.get("data") or {}
         district, thana, post_office = (_clean(values.get(key)) for key in ("district", "thana", "post office"))
+        district = canonical_district(district)
         if district:
             rows.append((district, thana, post_office))
     if not rows:
@@ -77,3 +127,4 @@ def load_fields(path: Path) -> tuple[FieldSpec, ...]:
             filter_by="district",
         ),
     )
+
